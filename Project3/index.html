@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Project 3: Action Chunking and Flow Matching</title>
+<title>Project 3: Action Chunking and Reward-Guided Flow Matching</title>
 <script src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
 <style>
   body { font-family: Georgia, serif; max-width: 860px; margin: 40px auto; padding: 0 20px; line-height: 1.55; color: #222; }
@@ -20,19 +20,19 @@
 </head>
 <body>
 
-<h1>Project 3: Action Chunking and Flow Matching on PushT</h1>
-<p class="meta">Bat-Orgil Erdenebat · CSCI 5499A · Parts 1 and 2 (undergraduate)</p>
+<h1>Project 3: Action Chunking and Reward-Guided Flow Matching on PushT</h1>
+<p class="meta">Bat-Orgil Erdenebat · CSCI 5499A · Parts 1–3 (Part 3 completed for extra credit)</p>
 
-<p>I trained two action-chunking policies for <code>gym_pusht/PushT-v0</code> from the same demonstrations: a direct MSE regression policy (Part 1) and a conditional flow-matching policy (Part 2). Both are judged by what they accomplish in the simulator on 30 held-out reset seeds, not by training loss.</p>
+<p>I trained two action-chunking policies for <code>gym_pusht/PushT-v0</code> from the same demonstrations: a direct MSE regression policy (Part 1) and a conditional flow-matching policy (Part 2). Both are judged by what they accomplish in the simulator on 30 held-out reset seeds, not by training loss. In Part 3, I ran a controlled study of whether giving better-performing experience more training weight improves the flow policy.</p>
 
-<p><b>Starter code.</b> Built on the UC Berkeley CS 185/285 Spring 2026 Assignment 1 starter code (dataset loader, normalizer, PushT evaluation loop). <b>My changes:</b> implemented <code>MSEPolicy</code>, <code>FlowMatchingPolicy</code>, and the training loop; added an episode-level train/validation split with the normalizer fit on training episodes only; added validation loss and validation rollouts for checkpoint selection; wrote <code>rollout.py</code> (adapted from the starter's <code>evaluate_policy</code> to accept seed lists, record <code>info["is_success"]</code>, runtime, and policy-noise seeds, without W&amp;B) and <code>evaluate.py</code> for the final test and figures.</p>
+<p><b>Starter code.</b> Built on the UC Berkeley CS 185/285 Spring 2026 Assignment 1 starter code (dataset loader, normalizer, PushT evaluation loop). <b>My changes:</b> implemented <code>MSEPolicy</code>, <code>FlowMatchingPolicy</code>, and the training loop; added an episode-level train/validation split with the normalizer fit on training episodes only; added validation loss and validation rollouts for checkpoint selection; wrote <code>rollout.py</code> (adapted from the starter's <code>evaluate_policy</code> to accept seed lists, record <code>info["is_success"]</code>, runtime, and policy-noise seeds, without W&amp;B), <code>evaluate.py</code> for the final test and figures, and <code>part_3.py</code> for the reward-guided fine-tuning study.</p>
 
 <h2>Setup and protocol</h2>
 <ul>
   <li><b>Observation</b> \(o_t \in \mathbb{R}^5\): pusher \((x, y)\), T position \((x, y)\), T angle. <b>Action</b> \(a_t \in \mathbb{R}^2\): target position for the pusher. <b>Chunk</b> \(A_t \in \mathbb{R}^{8\times 2}\) (\(K = 8\)).</li>
   <li>Predict a chunk, execute its 8 actions in order, then query again with the latest observation. If the environment terminates or truncates mid-chunk, the episode ends and the remaining actions are dropped.</li>
   <li>Observations and actions are z-score normalized with training-episode statistics; predicted chunks are denormalized and clipped to \([0, 512]\) before execution.</li>
-  <li><b>Seeds:</b> split seed 0, training seed 42, validation reset seeds 0–9, final test reset seeds 1000–1029. For flow, the policy-noise seed at test time equals the reset seed.</li>
+  <li><b>Seeds:</b> split seed 0, training seed 42, validation reset seeds 0–9, final test reset seeds 1000–1029, Part 3 collection reset seeds 2000–2024. For flow, the policy-noise seed at test time equals the reset seed.</li>
   <li><b>Checkpoint selection:</b> every 2,000 steps, run validation rollouts on seeds 0–9 and keep the checkpoint with the highest mean episode-max reward (ties broken by lower validation loss). Test seeds were never used for selection.</li>
   <li><b>Score:</b> \(R_e = \max_t r_{e,t}\), \(\text{Score} = \frac{1}{E}\sum_e R_e\). Success rate is reported separately from <code>info["is_success"]</code>.</li>
   <li><b>Hardware:</b> CPU only (WSL Ubuntu). No GPU.</li>
@@ -120,16 +120,59 @@
 
 <p><b>Limitations.</b> Each policy was trained with one training seed and evaluated with one checkpoint, so part of the difference could come from training randomness. Checkpoints were selected on only 10 validation seeds, which is noisy (the validation score jumped by as much as 0.2 between neighboring evaluations). Thirty test episodes give a reasonable estimate of the mean but a coarse estimate of success rate.</p>
 
-<h2>Part 3</h2>
-<p>Not attempted (graduate-only).</p>
+<h2>Part 3: Reward-guided fine-tuning, a controlled study (extra credit)</h2>
+<p><b>Research question:</b> can a flow-matching policy improve when its better-performing experience receives greater training weight? The method is reward-weighted flow-matching regression, a classroom adaptation motivated by Fan et al. (ICLR 2025, Sec. 4.2). I did not implement their Wasserstein regularization.</p>
+
+<h3>Task 1: Collecting rollouts and outcome feedback</h3>
+<p>The feedback comes from the simulator: each <code>env.step</code> returns a reward equal to clipped, normalized coverage of the target, so no human labels or learned reward model are needed. Using the <b>unchanged Part 2 checkpoint</b>, I ran 25 collection reset seeds (2000–2024, disjoint from validation and test) with two episodes per seed under different recorded policy-noise seeds (\(50000 + 2i\) and \(50000 + 2i + 1\)), for 50 episodes total. Rendering was off, with \(K = 8\), \(N = 10\), and the standard 300-step limit.</p>
+<p>At every policy query I saved the raw starting observation, the 8 actions actually executed (after denormalization and clipping), the episode ID, and both seeds. An incomplete final chunk (cut off by termination) was dropped from the fine-tuning data, but its rewards still count toward the episode score. After each episode, \(R_e = \max_t r_{e,t}\) was attached to every retained chunk from that episode. Saved observations and actions were normalized with the <b>frozen Part 2 statistics</b>; the normalizer was not refit.</p>
+<table>
+  <tr><th>Episodes</th><th>Retained chunks</th><th>Env steps</th><th>Collection time</th><th>Successes</th><th>Score mean ± std</th><th>Median</th><th>Min / max</th></tr>
+  <tr><td>50</td><td>1,805</td><td>14,638</td><td>7.7 s</td><td>3/50</td><td>0.763 ± 0.300</td><td>0.895</td><td>0.00 / 1.00</td></tr>
+</table>
+<img src="assets/part3/collection_scores.png" style="width:560px">
+<p class="cap">Distribution of the 50 collected episode scores.</p>
+<p><b>One saved pair, traced to its score.</b> Chunk #872 comes from episode 24 (reset seed 2012, policy seed 50024). Raw observation: pusher at (395.0, 145.0), T at (199.84, 137.91), angle 5.39 rad. Executed chunk (pusher targets): (367.3, 84.5), (350.3, 79.7), (324.2, 70.0), (308.3, 66.0), (293.2, 64.9), (283.7, 78.9), (264.8, 82.7), (252.8, 91.5), moving the pusher left toward the T. That episode's score was \(R = 0.888\), so this chunk gets \(u = \min(e^{2 \cdot 0.888}, 5) = \min(5.91, 5) = 5\), the capped maximum, and normalized weight \(w = 1.196\).</p>
+<p><b>Limitations of this credit assignment.</b> Every chunk in an episode gets the same score, so a good episode also rewards its weak chunks, and a bad episode penalizes chunks that may have been fine. Two episodes per reset seed reduce, but do not remove, differences in starting difficulty: a low score can reflect a hard start (a T far away or needing a large rotation) rather than bad actions. Uniform sampling over chunks also gives longer episodes more examples: failing episodes run the full 300 steps (about 37 chunks), while successful ones end early and contribute fewer.</p>
+
+<h3>Task 2: Fine-tuning with positive reward-based weights</h3>
+<p>I made three copies of the same Part 2 checkpoint: <b>A</b> stays frozen, <b>B</b> is fine-tuned with equal weights (\(\beta = 0\)), and <b>C</b> is fine-tuned with reward weights (\(\beta = 2\)). For each of the \(M = 1{,}805\) retained chunks:</p>
+<p>\[ u_j = \min\{\exp(\beta R_{e(j)}),\, 5\}, \qquad w_j = \frac{u_j}{M^{-1}\sum_{\ell} u_\ell}. \]</p>
+<p>The weights were computed once over the whole collection and held constant during training: \(u \in [1.00, 5.00]\), \(w \in [0.239, 1.196]\), mean 1. They are not all equal, so the collection does provide a weighting signal. However, the cap binds whenever \(R \ge \ln 5 / 2 \approx 0.80\), and the median episode score is 0.895, so more than half the episodes share the top weight. In practice the weighting mainly down-weights low-scoring episodes rather than ranking the good ones against each other.</p>
+<p>Each branch minimizes \(\mathcal{L}_b = 0.5\,\mathcal{L}_{\text{new},b} + 0.5\,\mathcal{L}_{\text{demo}}\), where \(\mathcal{L}_{\text{demo}}\) is the unweighted flow-matching loss on the original training demonstrations, recomputed with the branch's current weights at every update. Budget: 300 updates, Adam with learning rate \(10^{-4}\) (a fresh optimizer per branch), and minibatches of 64 collected chunks plus 64 demonstration chunks. B and C use the <b>identical pre-generated sequence</b> of minibatch indices, noise \(\epsilon\), and times \(\tau\), so the only difference between them is the weights. The per-chunk error is computed first (the mean over the chunk's 16 squared errors), then multiplied by that chunk's weight, then averaged. Nothing is backpropagated through the rollouts or rewards, and all weights are positive. The whole fine-tuning was repeated with a second fine-tuning seed (seeds 0 and 1), each giving a new minibatch/noise sequence shared by B and C.</p>
+<img src="assets/part3/finetune_losses.png">
+<p class="cap">Fine-tuning losses for B and C (fine-tuning seed 0): weighted loss on collected data (left) and demonstration replay loss (right).</p>
+
+<h3>Task 3: Comparison on the common test set</h3>
+<p>All conditions share the same architecture, normalizer, chunk length, flow steps (\(N = 10\)), execution protocol, and test seeds (1000–1029). B and C received exactly the same collected data and the same training budget.</p>
+<table>
+  <tr><th>Condition</th><th>Fine-tune seed</th><th>Mean \(R_e\) ± std</th><th>Success rate</th><th>Fine-tune time</th></tr>
+  <tr><td>A: frozen Part 2</td><td>–</td><td>0.729 ± 0.296</td><td>3.3% (1/30)</td><td>–</td></tr>
+  <tr><td>B: equal weights</td><td>0</td><td>0.752 ± 0.236</td><td>3.3% (1/30)</td><td>1.8 s*</td></tr>
+  <tr><td>C: reward weights</td><td>0</td><td><b>0.793 ± 0.265</b></td><td><b>13.3% (4/30)</b></td><td>0.7 s</td></tr>
+  <tr><td>B: equal weights</td><td>1</td><td>0.705 ± 0.315</td><td>10.0% (3/30)</td><td>0.7 s</td></tr>
+  <tr><td>C: reward weights</td><td>1</td><td>0.732 ± 0.258</td><td>10.0% (3/30)</td><td>0.7 s</td></tr>
+</table>
+<p class="cap">*Includes one-time warm-up for the first branch. Collection cost (7.7 s, 14,638 environment steps) is shared by B and C and reported separately. Each test evaluation (30 episodes) took 4.2–4.8 s.</p>
+<table>
+  <tr><th>Fine-tune seed</th><th>C − B</th><th>C − A</th><th>B − A</th></tr>
+  <tr><td>0</td><td>+0.042</td><td>+0.064</td><td>+0.023</td></tr>
+  <tr><td>1</td><td>+0.027</td><td>+0.003</td><td>−0.024</td></tr>
+</table>
+<img src="assets/part3/abc_comparison.png">
+<img src="assets/part3/rollout_C_seed1000.png">
+<p class="cap">Representative rollout of C (fine-tuning seed 0) from reset seed 1000, the same initial condition shown for Parts 1 and 2.</p>
+
+<p><b>Analysis.</b> The comparison that isolates reward weighting is C versus B, since both used the same data, budget, minibatches, and noise. C scored higher than B under both fine-tuning seeds (+0.042 and +0.027). The direction is consistent, but both gaps are smaller than the per-condition standard error over 30 episodes (about 0.045–0.055), so this is suggestive evidence, not a demonstrated improvement. C versus A was mixed: +0.064 with seed 0 but only +0.003 with seed 1. B versus A changed sign (+0.023, then −0.024), so fine-tuning on the policy's own rollouts with equal weights did not reliably help, and with seed 1 it was a small regression. This is why B is needed: C − A mixes three effects (new data, extra training, and weighting), while C − B separates out the weighting. Success counts were too small to conclude much: with seed 0, C succeeded 4/30 times versus 1/30 for both A and B; with seed 1, B and C tied at 3/30.</p>
+<p><b>Does the evidence support the hypothesis?</b> Partially. Reward weighting never did worse than equal weighting in either seed, but the size of the effect is within the noise of a 30-episode test and two fine-tuning seeds. Episode scores can also mislead: a high score credits every chunk in the episode, including unhelpful ones before the T happened to land well, and a low score may reflect a hard initial condition rather than poor actions. Because the cap makes most good episodes equal, the signal mostly separates "bad" from "not bad" episodes. All collected data also came from a single base checkpoint, and conclusions rely on that one Part 2 policy. A larger study would use more fine-tuning seeds, more test episodes, and a paired statistical test over the shared test seeds.</p>
 
 <h2>References</h2>
 <ul>
   <li>UC Berkeley CS 185/285, Spring 2026, Assignment 1: Imitation Learning, and its starter code.</li>
   <li>Lipman et al., <i>Flow Matching for Generative Modeling</i>, ICLR 2023.</li>
   <li>Chi et al., <i>Diffusion Policy: Visuomotor Policy Learning via Action Diffusion</i>, RSS 2023.</li>
+  <li>Fan et al., <i>Online Reward-Weighted Fine-Tuning of Flow Matching with Wasserstein Regularization</i>, ICLR 2025 (Sec. 4.2).</li>
 </ul>
-<p class="meta">Generative AI (Claude) was used to help explain concepts and draft code and text; I reviewed and ran everything submitted.</p>
 
 </body>
 </html>
