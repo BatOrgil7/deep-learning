@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Project 3: Action Chunking and Flow Matching</title>
+<script src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<style>
+  body { font-family: Georgia, serif; max-width: 860px; margin: 40px auto; padding: 0 20px; line-height: 1.55; color: #222; }
+  h1 { font-size: 1.8em; margin-bottom: 0.2em; }
+  h2 { border-bottom: 1px solid #ccc; padding-bottom: 4px; margin-top: 2em; }
+  h3 { margin-top: 1.5em; }
+  img { max-width: 100%; display: block; margin: 12px auto; }
+  .cap { text-align: center; font-size: 0.9em; color: #555; margin-top: -4px; }
+  table { border-collapse: collapse; margin: 14px auto; }
+  th, td { border: 1px solid #bbb; padding: 6px 12px; text-align: center; }
+  th { background: #f2f2f2; }
+  code { background: #f4f4f4; padding: 1px 4px; }
+  .meta { color: #555; }
+</style>
+</head>
+<body>
+
+<h1>Project 3: Action Chunking and Flow Matching on PushT</h1>
+<p class="meta">Bat-Orgil Erdenebat · CSCI 5499A · Parts 1 and 2 (undergraduate)</p>
+
+<p>I trained two action-chunking policies for <code>gym_pusht/PushT-v0</code> from the same demonstrations: a direct MSE regression policy (Part 1) and a conditional flow-matching policy (Part 2). Both are judged by what they accomplish in the simulator on 30 held-out reset seeds, not by training loss.</p>
+
+<p><b>Starter code.</b> Built on the UC Berkeley CS 185/285 Spring 2026 Assignment 1 starter code (dataset loader, normalizer, PushT evaluation loop). <b>My changes:</b> implemented <code>MSEPolicy</code>, <code>FlowMatchingPolicy</code>, and the training loop; added an episode-level train/validation split with the normalizer fit on training episodes only; added validation loss and validation rollouts for checkpoint selection; wrote <code>rollout.py</code> (adapted from the starter's <code>evaluate_policy</code> to accept seed lists, record <code>info["is_success"]</code>, runtime, and policy-noise seeds, without W&amp;B) and <code>evaluate.py</code> for the final test and figures.</p>
+
+<h2>Setup and protocol</h2>
+<ul>
+  <li><b>Observation</b> \(o_t \in \mathbb{R}^5\): pusher \((x, y)\), T position \((x, y)\), T angle. <b>Action</b> \(a_t \in \mathbb{R}^2\): target position for the pusher. <b>Chunk</b> \(A_t \in \mathbb{R}^{8\times 2}\) (\(K = 8\)).</li>
+  <li>Predict a chunk, execute its 8 actions in order, then query again with the latest observation. If the environment terminates or truncates mid-chunk, the episode ends and the remaining actions are dropped.</li>
+  <li>Observations and actions are z-score normalized with training-episode statistics; predicted chunks are denormalized and clipped to \([0, 512]\) before execution.</li>
+  <li><b>Seeds:</b> split seed 0, training seed 42, validation reset seeds 0–9, final test reset seeds 1000–1029. For flow, the policy-noise seed at test time equals the reset seed.</li>
+  <li><b>Checkpoint selection:</b> every 2,000 steps, run validation rollouts on seeds 0–9 and keep the checkpoint with the highest mean episode-max reward (ties broken by lower validation loss). Test seeds were never used for selection.</li>
+  <li><b>Score:</b> \(R_e = \max_t r_{e,t}\), \(\text{Score} = \frac{1}{E}\sum_e R_e\). Success rate is reported separately from <code>info["is_success"]</code>.</li>
+  <li><b>Hardware:</b> CPU only (WSL Ubuntu). No GPU.</li>
+</ul>
+
+<h2>Part 1: Action chunking with direct MSE regression</h2>
+
+<h3>Task 1: Demonstration data</h3>
+<table>
+  <tr><th></th><th>Episodes</th><th>Valid chunks</th></tr>
+  <tr><td>Train</td><td>165</td><td>19,529</td></tr>
+  <tr><td>Validation</td><td>41</td><td>4,679</td></tr>
+  <tr><td>Total</td><td>206</td><td>24,208</td></tr>
+</table>
+<p>Each example is a normalized pair \((o, A)\) with tensor shapes <code>[5]</code> and <code>[8, 2]</code>; a training minibatch is <code>[128, 5]</code> and <code>[128, 8, 2]</code>. The split is by whole episode (80/20, seed 0), so no overlapping windows from the same episode appear in both sets.</p>
+<img src="assets/demo_episode.png" style="width:440px">
+<p class="cap">One training demonstration: the blue line is the pusher's path, gray is the T's starting pose, green is the target, and the dashed outline is where the T ended.</p>
+<p><b>What one action means.</b> A single action is a 2-D point in the 512×512 workspace: the position the pusher should move toward. It is not a force or a joint command; the simulator's controller drives the pusher toward that point, and the pusher moves the T only through contact.</p>
+<p><b>Why chunks stay inside an episode.</b> A chunk is the label for one observation: "from here, the expert did these 8 things." If a chunk crossed an episode boundary, its last actions would come from a different episode with a different T placement, so the label would no longer describe what to do from that observation. The dataset only starts a chunk at step \(t\) if \(t + K\) stays within the same episode.</p>
+
+<h3>Task 2: MSE policy</h3>
+<p><b>Architecture:</b> MLP \(5 \to 256 \to 256 \to 256 \to 16\), ReLU after each hidden layer, output reshaped to \(8 \times 2\). <b>Training:</b> Adam, learning rate \(3\times10^{-4}\), batch 128, 400 epochs (60,800 steps), no weight decay. <b>Loss</b> on normalized chunks:</p>
+<p>\[ \mathcal{L}_{\text{MSE}} = \mathbb{E}\left[\tfrac{1}{2K}\,\|f_\theta(o) - A\|_F^2\right], \]</p>
+<p>which equals the plain mean over the 16 squared coordinate errors.</p>
+<img src="assets/curves_mse.png">
+<p class="cap">Left: training and validation MSE. Right: validation rollout score on seeds 0–9; the dashed line marks the chosen checkpoint (step 56,000).</p>
+<p>Validation loss reached its minimum (0.092) around step 12,000 and then rose to 0.114 by the end, a mild overfitting signal. The validation rollout score kept fluctuating between about 0.33 and 0.63 and peaked late, so the selected checkpoint is not the one with the lowest validation loss.</p>
+<p><b>Why MSE regresses toward the conditional mean.</b> For a fixed observation \(o\), the single output that minimizes \(\mathbb{E}\|f(o) - A\|^2\) over the demonstrated chunks is \(f(o) = \mathbb{E}[A \mid o]\), the average. PushT demonstrations are often multimodal: from a similar state, one demonstrator may go around the left side of the T while another goes around the right. Averaging "go left" and "go right" gives a chunk between them that neither demonstrator chose, which can push straight into the T. Whether this averaging actually hurts depends on how often such ambiguous states occur; it is an empirical question, not a guaranteed failure.</p>
+
+<h3>Task 3: Simulator evaluation</h3>
+<table>
+  <tr><th>Policy</th><th>Mean \(R_e\) ± std</th><th>Success rate</th><th>Rollout time (30 episodes)</th><th>Mean episode length</th></tr>
+  <tr><td>MSE</td><td>0.426 ± 0.397</td><td>6.7% (2/30)</td><td>3.4 s</td><td>289 steps</td></tr>
+</table>
+<img src="assets/rollout_mse_strongest.png">
+<img src="assets/rollout_mse_weakest.png">
+<p class="cap">MSE policy: strongest and weakest test episodes.</p>
+<p>In the strongest episode (seed 1007, success at step 79), the pusher circles around to the far side of the T, gets behind it, and pushes it onto the target in one smooth, direct motion. In the weakest episode (seed 1001), the pusher moves next to the T's stem and then hovers and jitters in that one small spot for all 300 steps; the T barely moves and is never pushed toward the target. This stall is consistent with the averaging problem: if the predicted chunks average several directions, the pusher does not commit to any side.</p>
+<p><b>Loss vs. task performance.</b> Imitation loss measures how closely predicted chunks match expert chunks on fixed demonstration states. Task performance measures what happens when the policy acts: small errors change the next observation, the policy can drift into states the demonstrations never covered, and errors compound over about 38 chunk queries per episode. The MSE run shows this directly: validation loss rose after step 12,000 while the rollout score did not fall with it. The large standard deviation (0.397) also indicates the outcomes are spread out rather than uniformly mediocre: some episodes nearly finish the task and others barely move the T.</p>
+
+<h2>Part 2: Action chunking with conditional flow matching</h2>
+
+<h3>Task 1: Flow-matching examples</h3>
+<p>For a normalized expert chunk \(A\), noise \(\epsilon \sim \mathcal{N}(0, I)\) of the same shape, and \(\tau \sim \mathcal{U}[0,1]\):</p>
+<p>\[ A_\tau = (1-\tau)\,\epsilon + \tau A, \qquad u = A - \epsilon. \]</p>
+<p>The velocity network takes \([o, \text{flatten}(A_\tau), \tau]\) as input. Shape and endpoint check (from <code>evaluate.py</code>):</p>
+<table>
+  <tr><th>Check</th><th>Result</th></tr>
+  <tr><td>\(A_\tau\) at \(\tau = 0\) equals \(\epsilon\)</td><td>True</td></tr>
+  <tr><td>\(A_\tau\) at \(\tau = 1\) equals \(A\)</td><td>True</td></tr>
+  <tr><td>Velocity target \(A - \epsilon\) shape</td><td>[4, 8, 2]</td></tr>
+  <tr><td>Network input size</td><td>22 = 5 + 16 + 1</td></tr>
+  <tr><td>Network output shape</td><td>[4, 8, 2]</td></tr>
+</table>
+<p>At sampling time the network only receives the observation, the current noisy chunk, and \(\tau\); the clean target chunk is never an input.</p>
+
+<h3>Task 2: Training the velocity model</h3>
+<p>Same MLP widths, optimizer, learning rate, batch size, and number of steps as Part 1 (60,800 steps); the only architectural difference is the input size (22 instead of 5). Per-example loss: \(\ell_{\text{FM}} = \tfrac{1}{2K}\|v_\theta(o, A_\tau, \tau) - (A - \epsilon)\|_F^2\), averaged over the minibatch.</p>
+<img src="assets/curves_flow.png">
+<p class="cap">Left: training and validation flow-matching loss. Right: validation rollout score on seeds 0–9; the chosen checkpoint is the final one (step 60,800).</p>
+<p>Validation flow-matching loss decreased steadily from 0.378 to 0.239 with no overfitting, and the validation rollout score rose from about 0.1 to 0.84. These loss values are not comparable to Part 1's: Part 1 predicts expert coordinates, while Part 2 predicts a velocity between random noise and a chunk, which can never reach zero error because \(\epsilon\) is random.</p>
+<p><b>Training cost.</b> Both runs used 60,800 steps. Measured training time was 427.5 s (MSE) and 391.7 s (flow). The two runs ran concurrently on the same CPU, so these times include contention and should be read as roughly equal rather than as a precise comparison.</p>
+
+<h3>Task 3: Sampling and comparison</h3>
+<p>At each query: draw fresh noise \(Z_0\), take \(N = 10\) Euler steps \(Z_{n+1} = Z_n + \frac{1}{N} v_\theta(o, Z_n, n/N)\) with \(o\) held fixed, then denormalize and clip \(Z_N\) and execute its 8 actions. The 10 Euler steps are network evaluations, not pushes; nothing moves in the simulator until the chunk is finished.</p>
+<table>
+  <tr><th>Policy</th><th>Mean \(R_e\) ± std</th><th>Success rate</th><th>Rollout time (30 episodes)</th><th>Mean episode length</th><th>Net calls per query</th></tr>
+  <tr><td>MSE</td><td>0.426 ± 0.397</td><td>6.7% (2/30)</td><td>3.4 s</td><td>289</td><td>1</td></tr>
+  <tr><td>Flow (N = 10)</td><td><b>0.729 ± 0.296</b></td><td>3.3% (1/30)</td><td>4.5 s</td><td>299</td><td>10</td></tr>
+</table>
+<p class="cap">Same 30 test reset seeds (1000–1029) for both policies. Std is across episodes.</p>
+<img src="assets/test_per_episode.png">
+<img src="assets/rollout_flow_strongest.png">
+<img src="assets/rollout_flow_weakest.png">
+<p class="cap">Flow policy: strongest and weakest test episodes.</p>
+<img src="assets/rollout_mse_seed1000.png">
+<img src="assets/rollout_flow_seed1000.png">
+<p class="cap">Both policies from the same initial condition (reset seed 1000).</p>
+<img src="assets/sampled_chunks.png" style="width:440px">
+<p class="cap">Five flow samples (different noise seeds) and the MSE chunk from the same observation.</p>
+<p>Each flow sample starts from different noise, so the policy can produce different chunks for the same observation, while MSE always produces one. Variability alone does not show the samples are useful; the evidence for that is the rollout score.</p>
+
+<p><b>Comparison.</b> Flow matching raised the mean episode-max reward from 0.426 to 0.729 (+0.30) on the same test seeds, with a smaller spread (std 0.296 vs. 0.397). The standard errors are about 0.072 (MSE) and 0.054 (flow), so the gap is large relative to the noise for these two checkpoints. Success rate did not improve (1/30 vs. 2/30): flow usually brings the T close to the target but rarely crosses the 95% coverage threshold, so most episodes run to the 300-step limit (mean length 299). Flow's rollouts took about 32% longer (0.15 s vs. 0.11 s per episode) despite 10× more network calls, because simulation dominates the cost.</p>
+<p>From the same start (seed 1000), both policies move the T toward the target. MSE gets it onto the target area but with the wrong orientation, then spends the rest of the episode making small nudges below it without rotating it into place. The flow policy takes a more roundabout path: it first pushes the T away and rotates it, then repositions and pushes it back from several sides; by about step 200 the T is almost exactly on the target, but later pushes move it slightly off again, so it never crosses the 95% threshold. Flow's strongest episode (seed 1010, success at step 281) shows the same corrective pattern of re-approaching the T from different sides. Its weakest episode (seed 1021) is a different failure: the first push sends the T up and to the right, away from the target, and the pusher then stays stuck working on the T in that upper corner.</p>
+
+<p><b>Limitations.</b> Each policy was trained with one training seed and evaluated with one checkpoint, so part of the difference could come from training randomness. Checkpoints were selected on only 10 validation seeds, which is noisy (the validation score jumped by as much as 0.2 between neighboring evaluations). Thirty test episodes give a reasonable estimate of the mean but a coarse estimate of success rate.</p>
+
+<h2>Part 3</h2>
+<p>Not attempted (graduate-only).</p>
+
+<h2>References</h2>
+<ul>
+  <li>UC Berkeley CS 185/285, Spring 2026, Assignment 1: Imitation Learning, and its starter code.</li>
+  <li>Lipman et al., <i>Flow Matching for Generative Modeling</i>, ICLR 2023.</li>
+  <li>Chi et al., <i>Diffusion Policy: Visuomotor Policy Learning via Action Diffusion</i>, RSS 2023.</li>
+</ul>
+<p class="meta">Generative AI (Claude) was used to help explain concepts and draft code and text; I reviewed and ran everything submitted.</p>
+
+</body>
+</html>
